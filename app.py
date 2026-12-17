@@ -1,4 +1,5 @@
 import hmac
+import os
 import sqlite3
 from contextlib import closing
 from datetime import date
@@ -6,19 +7,11 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-DB = "hr.db"
+import agents
+from agents import DB
+from app_db import SCHEMA
 st.set_page_config(page_title="HR Agency Portal", page_icon="🗂️", layout="wide")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS employees(id INTEGER PRIMARY KEY, name TEXT, role TEXT,
-  email TEXT, joined TEXT, salary REAL);
-CREATE TABLE IF NOT EXISTS attendance(day TEXT, emp_id INTEGER, status TEXT,
-  PRIMARY KEY(day, emp_id));
-CREATE TABLE IF NOT EXISTS leaves(id INTEGER PRIMARY KEY, emp_id INTEGER, start TEXT,
-  finish TEXT, reason TEXT, status TEXT);
-CREATE TABLE IF NOT EXISTS candidates(id INTEGER PRIMARY KEY, name TEXT, position TEXT,
-  client TEXT, stage TEXT, recruiter TEXT);
-"""
 
 # Sample data: replace from the app (Employees page) or edit here before first run.
 EMPLOYEES = [
@@ -37,6 +30,7 @@ STAGES = ["Applied", "Screening", "Interview", "Offer", "Hired", "Rejected"]
 def run(sql, args=()):
     with closing(sqlite3.connect(DB)) as con, con:
         con.execute(sql, args)
+    st.session_state.changed = True
 
 
 def query(sql, args=()):
@@ -45,12 +39,59 @@ def query(sql, args=()):
 
 
 def init_db():
+    fresh = not os.path.exists(DB)
     with closing(sqlite3.connect(DB)) as con, con:
         con.executescript(SCHEMA)
         if con.execute("SELECT COUNT(*) FROM employees").fetchone()[0] == 0:
             con.executemany(
                 "INSERT INTO employees(name,role,email,joined,salary) VALUES(?,?,?,?,?)",
                 EMPLOYEES)
+    if fresh:
+        try:
+            book = agents.sheet()
+            if book:
+                agents.pull(book)
+        except Exception as error:
+            os.remove(DB)
+            st.error(f"Could not read the Google Sheet: {error}")
+            st.stop()
+
+
+def load_secrets():
+    for key in ("GOOGLE_CREDENTIALS", "SHEET_ID", "EMAIL_ADDRESS", "EMAIL_APP_PASSWORD", "REPORT_TO"):
+        try:
+            os.environ[key] = str(st.secrets[key])
+        except (KeyError, FileNotFoundError):
+            pass
+
+
+def sync():
+    if st.session_state.get("changed"):
+        try:
+            book = agents.sheet()
+            if book:
+                agents.push(book)
+            st.session_state.changed = False
+        except Exception as error:
+            st.warning(f"Saved in the app, but not to Google Sheets: {error}")
+
+
+def ai_team():
+    st.title("Agent Team")
+    st.caption("The Project Manager runs and audits the other 7 agents.")
+    if st.button("Run all agents now"):
+        try:
+            log, text, logged, sent = agents.run_team()
+        except Exception as error:
+            st.error(f"Run failed: {error}")
+            return
+        st.session_state.changed = True
+        st.session_state.report = (log, text, logged, sent)
+    if "report" in st.session_state:
+        log, text, logged, sent = st.session_state.report
+        st.dataframe(pd.DataFrame(log, columns=agents.HEADER), hide_index=True)
+        st.write(f"Google Sheet: {'logged' if logged else 'not set up'}. Email: {'sent' if sent else 'not set up'}.")
+        st.text(text)
 
 
 def login():
@@ -108,6 +149,7 @@ def employees():
             for r in edited.astype(object).where(edited.notna(), None).to_dict("records"):
                 con.execute("INSERT INTO employees VALUES(?,?,?,?,?,?)",
                             (r["id"], r["name"], r["role"], r["email"], r["joined"], r["salary"]))
+        st.session_state.changed = True
         st.success("Changes saved.")
 
 
@@ -154,6 +196,7 @@ def leave():
         for col, text, status in ((a, "Approve", "Approved"), (b, "Reject", "Rejected")):
             if col.button(text):
                 run("UPDATE leaves SET status=? WHERE id=?", (status, pick))
+                sync()
                 st.rerun()
 
 
@@ -181,6 +224,7 @@ def recruitment():
     stage = st.selectbox("New stage", STAGES)
     if st.button("Update stage"):
         run("UPDATE candidates SET stage=? WHERE id=?", (stage, who))
+        sync()
         st.rerun()
 
 
@@ -193,12 +237,15 @@ def payroll():
     st.download_button("Download payroll CSV", df.to_csv(index=False), "payroll.csv")
 
 
+load_secrets()
 login()
 init_db()
 pages = {"Dashboard": dashboard, "Employees": employees, "Attendance": attendance,
-         "Leave": leave, "Recruitment": recruitment, "Payroll": payroll}
+         "Leave": leave, "Recruitment": recruitment, "Payroll": payroll,
+         "Agent Team": ai_team}
 choice = st.sidebar.radio("Menu", list(pages))
 if st.sidebar.button("Log out"):
     st.session_state.ok = False
     st.rerun()
 pages[choice]()
+sync()
